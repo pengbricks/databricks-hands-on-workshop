@@ -1,0 +1,8 @@
+command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+env:
+  # Resource key "postgres": resolves to the Lakebase endpoint path.
+  - name: LAKEBASE_ENDPOINT
+    valueFrom: postgres
+  # Resource key "genie": resolves to the Genie Agent's ID.
+  - name: GENIE_SPACE_ID
+    valueFrom: genie
