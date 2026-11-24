@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admissions chat</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1b1b1b; }
+  nav button { font: inherit; padding: .5rem 1rem; border: 0; border-bottom: 3px solid transparent; background: none; cursor: pointer; }
+  nav button[aria-selected="true"] { border-color: #c2410c; font-weight: 600; }
+  nav { border-bottom: 1px solid #ddd; margin-bottom: 1.5rem; }
+  label { display: block; margin: .75rem 0 .25rem; font-weight: 600; }
+  input { font: inherit; width: 100%; padding: .5rem; border: 1px solid #999; border-radius: 4px; box-sizing: border-box; }
+  button.action { font: inherit; margin: .75rem .5rem 0 0; padding: .5rem 1rem; border: 0; border-radius: 4px; background: #1b3139; color: #fff; cursor: pointer; }
+  button.action.secondary { background: #fff; color: #1b3139; border: 1px solid #1b3139; }
+  button.action:disabled { opacity: .6; cursor: wait; }
+  table { border-collapse: collapse; width: 100%; margin-top: .5rem; }
+  td { white-space: pre-wrap; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+  pre { background: #f4f4f4; padding: .75rem; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+  #chat { display: flex; flex-direction: column; gap: .75rem; margin-bottom: 1rem; }
+  .turn { padding: .75rem 1rem; border-radius: 8px; }
+  .turn.you { background: #1b3139; color: #fff; align-self: flex-end; max-width: 80%; }
+  .turn.genie { background: #f4f4f4; overflow-x: auto; }
+  .turn.genie p { margin: 0 0 .5rem; white-space: pre-wrap; }
+  details { margin-top: .5rem; }
+  summary { cursor: pointer; font-weight: 600; }
+  #message { color: #b91c1c; min-height: 1.2rem; }
+</style>
+</head>
+<body>
+<h1>Admissions chat</h1>
+<nav role="tablist">
+  <button role="tab" id="tab-chat" aria-selected="true" aria-controls="panel-chat">Chat</button>
+  <button role="tab" id="tab-api" aria-selected="false" aria-controls="panel-api">Use in an API</button>
+</nav>
+
+<section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+  <div id="chat" aria-live="polite"></div>
+  <form id="ask-form">
+    <label for="question">Ask your Genie Agent about college admissions</label>
+    <input id="question" required placeholder="Which institutions are the most selective?">
+    <button class="action" id="ask" type="submit">Ask</button>
+    <button class="action secondary" id="new-conversation" type="button">New conversation</button>
+  </form>
+  <p id="message" role="status"></p>
+
+  <h2 id="count"></h2>
+  <table>
+    <thead><tr><th>Question</th><th>Answer</th><th>Asked</th></tr></thead>
+    <tbody id="history"></tbody>
+  </table>
+</section>
+
+<section id="panel-api" role="tabpanel" aria-labelledby="tab-api" hidden>
+  <p>The app serves two routes under <code>/api</code>. Each call needs a Databricks OAuth token. A token lasts one hour.</p>
+  <table>
+    <thead><tr><th>Method</th><th>Path</th><th>Does</th></tr></thead>
+    <tbody>
+      <tr><td>POST</td><td><code>/api/ask</code></td><td>Asks the Genie Agent and saves the answer. JSON body: <code>question</code>, and <code>conversation_id</code> for a follow-up</td></tr>
+      <tr><td>GET</td><td><code>/api/history</code></td><td>Lists the saved questions and answers from Lakebase</td></tr>
+    </tbody>
+  </table>
+
+  <h2>1. Get a token</h2>
+  <p>Install the <a href="https://docs.databricks.com/aws/en/dev-tools/cli/install">Databricks CLI</a>, then run:</p>
+  <pre id="token-commands"></pre>
+  <p>Copy the <code>access_token</code> value from the output.</p>
+
+  <h2>2. Call the app with curl</h2>
+  <pre id="curl-commands"></pre>
+  <p>An answer can take up to a minute. The response holds <code>answer</code>, <code>sql</code>, <code>columns</code>, <code>rows</code>, and <code>conversation_id</code>.</p>
+
+  <h2>3. Call the app with Postman</h2>
+  <ol>
+    <li>Create a request. Set the method to <code>POST</code> and the URL to <code id="postman-url"></code>.</li>
+    <li>On the <strong>Authorization</strong> tab, choose <strong>Bearer Token</strong> and paste the token.</li>
+    <li>On the <strong>Body</strong> tab, choose <strong>raw</strong> and <strong>JSON</strong>, and paste:
+      <pre>{"question": "Which states received the most applications in 2023?"}</pre></li>
+    <li>Click <strong>Send</strong>. The response is Genie's answer with the SQL it ran.</li>
+  </ol>
+</section>
+
+<script>
+const app = window.location.origin;
+const $ = (id) => document.getElementById(id);
+let conversationId = null;
+
+for (const tab of document.querySelectorAll('[role="tab"]')) {
+  tab.addEventListener("click", () => {
+    for (const other of document.querySelectorAll('[role="tab"]')) {
+      const selected = other === tab;
+      other.setAttribute("aria-selected", selected);
+      $(other.getAttribute("aria-controls")).hidden = !selected;
+    }
+  });
+}
+
+async function call(path, options) {
+  const response = await fetch(path, options);
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.detail || response.statusText);
+  return body;
+}
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+// Genie marks key values with **bold**. Render that without using innerHTML.
+function rich(tag, text) {
+  const node = element(tag);
+  String(text).split("**").forEach((part, index) => {
+    node.append(index % 2 ? element("strong", part) : part);
+  });
+  return node;
+}
+
+function resultTable(columns, rows) {
+  const table = element("table");
+  const head = element("tr");
+  head.append(...columns.map((name) => element("th", name)));
+  table.append(head);
+  for (const row of rows) {
+    const line = element("tr");
+    line.append(...row.map((value) => element("td", value === null ? "" : value)));
+    table.append(line);
+  }
+  return table;
+}
+
+function showAnswer(result) {
+  const turn = element("div", undefined, "turn genie");
+  turn.append(rich("p", result.answer || "Genie returned no text."));
+  if (result.rows.length) turn.append(resultTable(result.columns, result.rows));
+  if (result.sql) {
+    const details = element("details");
+    details.append(element("summary", "SQL Genie ran"), element("pre", result.sql));
+    turn.append(details);
+  }
+  $("chat").append(turn);
+}
+
+async function loadHistory() {
+  const history = await call("/api/history");
+  $("count").textContent = `${history.length} ${history.length === 1 ? "question" : "questions"} saved in Lakebase`;
+  $("history").replaceChildren(...history.map((turn) => {
+    const row = element("tr");
+    row.append(
+      element("td", turn.question),
+      rich("td", turn.answer),
+      element("td", new Date(turn.created_at).toLocaleString()),
+    );
+    return row;
+  }));
+}
+
+$("ask-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const question = $("question").value;
+  $("message").textContent = "";
+  $("chat").append(element("div", question, "turn you"));
+  $("question").value = "";
+  $("ask").disabled = true;
+  $("ask").textContent = "Asking Genie...";
+  try {
+    const result = await call("/api/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, conversation_id: conversationId }),
+    });
+    conversationId = result.conversation_id;
+    showAnswer(result);
+    await loadHistory();
+  } catch (error) {
+    $("message").textContent = error.message;
+  } finally {
+    $("ask").disabled = false;
+    $("ask").textContent = "Ask";
+  }
+});
+
+$("new-conversation").addEventListener("click", () => {
+  conversationId = null;
+  $("chat").replaceChildren();
+  $("message").textContent = "";
+});
+
+async function fillApiTab() {
+  const { workspace_host } = await call("/api/info");
+  $("token-commands").textContent =
+    `databricks auth login --host ${workspace_host}\n` +
+    `databricks auth token --host ${workspace_host}`;
+  $("curl-commands").textContent =
+    `export TOKEN="<paste the access_token>"\n\n` +
+    `# Ask the Genie Agent\n` +
+    `curl -X POST "${app}/api/ask" \\\n` +
+    `  -H "Authorization: Bearer $TOKEN" \\\n` +
+    `  -H "Content-Type: application/json" \\\n` +
+    `  -d '{"question": "Which states received the most applications in 2023?"}'\n\n` +
+    `# List the saved questions and answers\n` +
+    `curl "${app}/api/history" -H "Authorization: Bearer $TOKEN"`;
+  $("postman-url").textContent = `${app}/api/ask`;
+}
+
+loadHistory().catch((error) => { $("message").textContent = error.message; });
+fillApiTab();
+</script>
+</body>
+</html>
